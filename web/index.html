@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Expense Tracker</title>
+    <link rel="stylesheet" href="./src/style.css" />
+  </head>
+  <body>
+    <header class="app-header">
+      <h1>Expense Tracker</h1>
+      <div class="auth-bar">
+        <span id="user-label" class="user-label" hidden></span>
+        <button id="login-btn" type="button" hidden>Sign in</button>
+        <button id="logout-btn" type="button" hidden>Sign out</button>
+      </div>
+    </header>
+
+    <main id="app" class="app" hidden>
+      <!-- Upload control (Requirement 17.1). -->
+      <section class="panel" id="upload-panel">
+        <h2>Upload a bill</h2>
+        <p class="hint">JPEG, PNG, HEIC, or PDF, up to 10 MB.</p>
+        <input
+          id="file-input"
+          type="file"
+          accept="image/jpeg,image/png,image/heic,application/pdf,.jpg,.jpeg,.png,.heic,.pdf"
+        />
+        <button id="upload-btn" type="button">Upload</button>
+        <p id="upload-status" class="upload-status" role="status" aria-live="polite"></p>
+      </section>
+
+      <!-- Totals panel: Month_Total and Category_Subtotal breakdown ABOVE the
+           list (Requirement 17.2). Extension point 13.3 will add the delta and
+           needs-review filter here. -->
+      <section class="panel" id="totals-panel">
+        <div class="panel-head">
+          <h2>This period</h2>
+          <!-- Reporting_Period selector (Requirement 17.3). Choosing a mode
+               drives the totals panel, per-category deltas, the anomaly list,
+               and the download control's default period. "Current month" omits
+               the period so the API defaults to the caller's current
+               Expense_Month (Requirement 16.6). -->
+          <div class="period-control" role="group" aria-label="Reporting period">
+            <label class="period-label" for="period-mode">Reporting period</label>
+            <select id="period-mode" aria-label="Reporting period mode">
+              <option value="current">Current month</option>
+              <option value="month">Specific month</option>
+              <option value="range">Range</option>
+              <option value="all">All months</option>
+            </select>
+            <input
+              id="period-month"
+              type="text"
+              inputmode="numeric"
+              placeholder="YYYY-MM"
+              aria-label="Month (YYYY-MM)"
+              hidden
+            />
+            <span id="period-range" class="period-range" hidden>
+              <input
+                id="period-start"
+                type="text"
+                inputmode="numeric"
+                placeholder="YYYY-MM"
+                aria-label="Start month (YYYY-MM)"
+              />
+              <span class="period-sep">to</span>
+              <input
+                id="period-end"
+                type="text"
+                inputmode="numeric"
+                placeholder="YYYY-MM"
+                aria-label="End month (YYYY-MM)"
+              />
+            </span>
+            <button id="period-apply" type="button" hidden>Apply</button>
+            <span id="period-status" class="period-status" role="status" aria-live="polite"></span>
+          </div>
+        </div>
+        <div id="totals-content" class="totals-content">
+          <p class="hint">Loading totals…</p>
+        </div>
+        <!-- Anomaly list (Requirement 17.9): every Anomaly_Flag of the selected
+             Reporting_Period, read from the anomalies embedded in /totals. Each
+             entry shows its flag, the month, and the category/biller/bill it
+             refers to. -->
+        <div id="anomalies-content" class="anomalies-content" aria-live="polite"></div>
+      </section>
+
+      <!-- Bill table (Requirement 17.2, list of bills). Extension point 13.2
+           will add per-row mutation controls; 13.3 adds live status + filter. -->
+      <section class="panel" id="bills-panel">
+        <div class="panel-head">
+          <h2>Bills</h2>
+          <!-- Needs-review count + filter toggle (Requirement 17.5). The count
+               reflects /totals.needs_review_count; the checkbox filters the
+               table to Status needs_review client-side. -->
+          <div class="review-controls">
+            <span id="needs-review-count" class="review-count" aria-live="polite">0 need review</span>
+            <label class="review-filter">
+              <input type="checkbox" id="review-filter" />
+              Show only needs-review
+            </label>
+          </div>
+          <!-- Download control (Requirement 17.7). Defaults to the published
+               all-months Consolidated_Sheet; a specific YYYY-MM streams CSV. -->
+          <div class="download-control">
+            <input
+              id="download-period"
+              type="text"
+              inputmode="numeric"
+              placeholder="all or YYYY-MM"
+              value="all"
+              aria-label="Reporting period to download (all or YYYY-MM)"
+            />
+            <button id="download-btn" type="button">Download sheet</button>
+          </div>
+        </div>
+        <p id="download-status" class="download-status" role="status" aria-live="polite"></p>
+        <p id="bills-status" class="bills-status" role="status" aria-live="polite"></p>
+        <div id="bills-content" class="bills-content">
+          <p class="hint">Loading bills…</p>
+        </div>
+      </section>
+    </main>
+
+    <section id="signed-out" class="signed-out">
+      <p>Please sign in to upload bills and view your spending.</p>
+      <button id="signed-out-login-btn" type="button">Sign in</button>
+    </section>
+
+    <script type="module" src="./src/main.js"></script>
+  </body>
+</html>

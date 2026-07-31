@@ -1,0 +1,55 @@
+[project]
+name = "receipt-to-spreadsheet"
+version = "0.1.0"
+description = "Monthly expense tracker: upload bills to S3, extract, categorize, and produce one consolidated CSV with per-month totals and a grand total."
+requires-python = ">=3.12"
+
+# Runtime dependency. AWS SDK is used only in the adapters/handlers layers,
+# never under src/core/ (enforced by tests/test_import_boundary.py).
+dependencies = [
+    "boto3==1.35.*",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest==8.3.*",
+    "hypothesis==6.112.*",
+    "moto==5.0.*",
+    "pytest-cov",
+    "ruff",
+]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+minversion = "8.0"
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "-ra"
+
+[tool.coverage.run]
+branch = true
+source = ["src/core"]
+
+[tool.ruff]
+target-version = "py312"
+src = ["src", "tests"]
+line-length = 100
+
+[tool.ruff.lint]
+# General lint rules plus flake8-tidy-imports for the module-boundary guard.
+select = ["E", "F", "I", "TID"]
+
+[tool.ruff.lint.flake8-tidy-imports]
+# Reinforces the core module boundary at lint time. The authoritative,
+# path-scoped enforcement lives in tests/test_import_boundary.py, which fails
+# if any module under src/core/ imports boto3 or botocore.
+ban-relative-imports = "parents"

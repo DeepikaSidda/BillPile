@@ -1,0 +1,454 @@
+:root {
+  --bg: #f6f7f9;
+  --panel-bg: #ffffff;
+  --border: #e2e5ea;
+  --text: #1f2733;
+  --muted: #6b7480;
+  --accent: #2f6feb;
+  --ok: #1f8a4c;
+  --warn: #b7791f;
+  --error: #c0392b;
+  --busy: #2f6feb;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+  color: var(--text);
+  background: var(--bg);
+  line-height: 1.5;
+}
+
+.app-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 1rem 1.5rem;
+  background: var(--panel-bg);
+  border-bottom: 1px solid var(--border);
+}
+
+.app-header h1 {
+  font-size: 1.25rem;
+  margin: 0;
+}
+
+.auth-bar {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+}
+
+.user-label {
+  color: var(--muted);
+  font-size: 0.9rem;
+}
+
+button {
+  font: inherit;
+  padding: 0.45rem 0.9rem;
+  border: 1px solid var(--accent);
+  background: var(--accent);
+  color: #fff;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+button:hover {
+  filter: brightness(1.05);
+}
+
+button:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.app {
+  max-width: 900px;
+  margin: 1.5rem auto;
+  padding: 0 1.5rem;
+  display: grid;
+  gap: 1.25rem;
+}
+
+.panel {
+  background: var(--panel-bg);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 1.25rem;
+}
+
+.panel h2 {
+  margin-top: 0;
+  font-size: 1.05rem;
+}
+
+.hint {
+  color: var(--muted);
+  font-size: 0.9rem;
+}
+
+.error {
+  color: var(--error);
+}
+
+#upload-panel input[type='file'] {
+  display: block;
+  margin: 0.5rem 0;
+}
+
+.upload-status {
+  min-height: 1.2rem;
+  font-size: 0.9rem;
+  margin: 0.5rem 0 0;
+}
+
+.upload-status[data-kind='ok'] {
+  color: var(--ok);
+}
+.upload-status[data-kind='warn'] {
+  color: var(--warn);
+}
+.upload-status[data-kind='error'] {
+  color: var(--error);
+}
+.upload-status[data-kind='busy'] {
+  color: var(--busy);
+}
+
+.totals-content {
+  display: grid;
+  gap: 1rem;
+}
+
+.total-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.total-list li {
+  display: flex;
+  justify-content: space-between;
+  padding: 0.3rem 0;
+  border-bottom: 1px dashed var(--border);
+}
+
+.total-list .value {
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+}
+
+table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.92rem;
+}
+
+th,
+td {
+  text-align: left;
+  padding: 0.45rem 0.5rem;
+  border-bottom: 1px solid var(--border);
+}
+
+th.num,
+td.num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.status {
+  display: inline-block;
+  padding: 0.1rem 0.5rem;
+  border-radius: 999px;
+  font-size: 0.8rem;
+  background: #eef1f6;
+  color: var(--muted);
+}
+
+.status-processing {
+  background: #e7f0ff;
+  color: var(--accent);
+}
+.status-confirmed {
+  background: #e6f5ec;
+  color: var(--ok);
+}
+.status-needs_review {
+  background: #fdf1dd;
+  color: var(--warn);
+}
+.status-suspected_duplicate {
+  background: #fdecea;
+  color: var(--error);
+}
+.status-failed {
+  background: #fdecea;
+  color: var(--error);
+}
+
+/* Bills panel header + download control (task 13.2). */
+.panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+}
+
+.panel-head h2 {
+  margin: 0;
+}
+
+/* Needs-review count + filter toggle (task 13.3, Requirement 17.5). */
+.review-controls {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+}
+
+.review-count {
+  font-size: 0.85rem;
+  padding: 0.1rem 0.55rem;
+  border-radius: 999px;
+  background: #eef1f6;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.review-count[data-pending='yes'] {
+  background: #fdf1dd;
+  color: var(--warn);
+  font-weight: 600;
+}
+
+.review-filter {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  font-size: 0.85rem;
+  color: var(--muted);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.review-filter input {
+  cursor: pointer;
+}
+
+/* Reporting_Period selector (task 18.4, Requirement 17.3). */
+.period-control {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+}
+
+.period-label {
+  font-size: 0.85rem;
+  color: var(--muted);
+}
+
+.period-control select,
+.period-control input {
+  font: inherit;
+  padding: 0.35rem 0.45rem;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+
+.period-control input {
+  width: 7rem;
+}
+
+.period-range {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.period-sep {
+  font-size: 0.85rem;
+  color: var(--muted);
+}
+
+.period-status {
+  font-size: 0.85rem;
+  min-height: 1.1rem;
+}
+
+.period-status[data-kind='warn'] {
+  color: var(--warn);
+}
+
+.period-status[data-kind='error'] {
+  color: var(--error);
+}
+
+/* Per-category delta column (task 13.3, Requirement 17.4). */
+.delta {
+  font-variant-numeric: tabular-nums;
+}
+
+.delta-up {
+  color: var(--error);
+}
+
+.delta-down {
+  color: var(--ok);
+}
+
+.delta-flat {
+  color: var(--muted);
+}
+
+/* Anomaly list (task 15.3, Requirement 17.9). */
+.anomalies-content:not(:empty) {
+  margin-top: 0.5rem;
+}
+
+.anomalies-content h3 {
+  margin: 0 0 0.4rem;
+  font-size: 0.95rem;
+}
+
+.anomaly-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 0.4rem;
+}
+
+.anomaly {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.4rem 0.6rem;
+  border: 1px solid var(--border);
+  border-left-width: 4px;
+  border-radius: 6px;
+  background: #fdf6ea;
+  font-size: 0.88rem;
+}
+
+.anomaly-missing_expected_bill {
+  border-left-color: var(--warn);
+}
+
+.anomaly-unusual_increase {
+  border-left-color: var(--error);
+}
+
+.anomaly-suspected_duplicate {
+  border-left-color: var(--accent);
+}
+
+.anomaly-flag {
+  font-weight: 600;
+}
+
+.anomaly-month {
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.anomaly-ref {
+  color: var(--text);
+}
+
+.download-control {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.download-control input {
+  font: inherit;
+  padding: 0.4rem 0.5rem;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  width: 8rem;
+}
+
+.download-status,
+.bills-status {
+  min-height: 1.2rem;
+  font-size: 0.9rem;
+  margin: 0.4rem 0 0;
+}
+
+.download-status[data-kind='ok'],
+.bills-status[data-kind='ok'] {
+  color: var(--ok);
+}
+.download-status[data-kind='warn'],
+.bills-status[data-kind='warn'] {
+  color: var(--warn);
+}
+.download-status[data-kind='error'],
+.bills-status[data-kind='error'] {
+  color: var(--error);
+}
+.download-status[data-kind='busy'],
+.bills-status[data-kind='busy'] {
+  color: var(--busy);
+}
+
+/* Per-row mutation controls. */
+td.actions {
+  min-width: 18rem;
+}
+
+.correction {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem;
+  margin-bottom: 0.4rem;
+}
+
+.correction select,
+.correction input {
+  font: inherit;
+  padding: 0.3rem 0.4rem;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+
+.correction .corr-value,
+.correction .corr-category {
+  width: 8rem;
+}
+
+.actions button {
+  padding: 0.3rem 0.6rem;
+  font-size: 0.85rem;
+}
+
+.actions .resolve {
+  display: inline-flex;
+  gap: 0.35rem;
+  margin-left: 0.4rem;
+}
+
+button.danger {
+  background: var(--error);
+  border-color: var(--error);
+}
+
+.signed-out {
+  max-width: 480px;
+  margin: 4rem auto;
+  padding: 2rem;
+  text-align: center;
+  background: var(--panel-bg);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}

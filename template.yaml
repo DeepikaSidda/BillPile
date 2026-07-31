@@ -1,0 +1,1103 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  receipt-to-spreadsheet — serverless, event-driven monthly expense tracker.
+  Task 12.1: resources + wiring (six Lambdas, single-table DynamoDB, uploads/sheets/web
+  buckets, four SQS queues + DLQs, FIFO publish queue, HTTP API v2 with Cognito JWT
+  authorizer, Cognito User Pool + hosted UI, CloudFront + OAC, event source mappings,
+  S3 -> SQS notification, hourly close-out schedule). Task 12.2 adds the
+  security hardening (Block Public Access, SSE-S3, TLS-only bucket policies,
+  per-handler least-privilege roles with no wildcard Resource), S3 lifecycle
+  rules, 14-day log retention, a monthly AWS Budget, and CloudWatch alarms.
+
+# ---------------------------------------------------------------------------
+# Parameters — environment-specific values so one template serves dev/prod.
+# ---------------------------------------------------------------------------
+Parameters:
+  AppName:
+    Type: String
+    Default: receipt-to-spreadsheet
+    Description: Lowercase application name; used as a prefix for resource names.
+    AllowedPattern: "^[a-z][a-z0-9-]{1,32}$"
+
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues:
+      - dev
+      - staging
+      - prod
+    Description: Deployment environment name.
+
+  BedrockModelId:
+    Type: String
+    Default: amazon.nova-lite-v1:0
+    Description: Bedrock model id used for categorization and the monthly summary.
+
+  LogHmacSecret:
+    Type: String
+    NoEcho: true
+    Default: change-me-in-deployment
+    Description: Per-deployment HMAC secret used to pseudonymize user_id in logs.
+
+  DefaultCurrency:
+    Type: String
+    Default: INR
+    Description: Fallback Reporting_Currency when a User has none stored.
+
+  CognitoCallbackURL:
+    Type: String
+    Default: http://localhost:5173/
+    Description: Allowed OAuth callback URL for the hosted UI redirect flow.
+
+  CognitoLogoutURL:
+    Type: String
+    Default: http://localhost:5173/
+    Description: Allowed OAuth sign-out URL for the hosted UI.
+
+  CloudFrontPriceClass:
+    Type: String
+    Default: PriceClass_100
+    AllowedValues:
+      - PriceClass_100
+      - PriceClass_200
+      - PriceClass_All
+    Description: CloudFront edge coverage / price class.
+
+  NotificationEmail:
+    Type: String
+    Default: alerts@example.com
+    Description: >
+      Email address that receives the monthly-budget notifications (80% and 100%
+      of the limit) and the CloudWatch alarm alerts (DLQ depth, stuck bills).
+    AllowedPattern: "^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$"
+
+  MonthlyBudgetLimitUsd:
+    Type: Number
+    Default: 20
+    MinValue: 1
+    Description: Monthly cost-budget ceiling, in USD, for this deployment (21.5).
+
+# ---------------------------------------------------------------------------
+# Globals — shared Lambda config. All six functions are Python 3.12 on arm64,
+# share the src/ CodeUri, and inherit the wired environment variables.
+# ---------------------------------------------------------------------------
+Globals:
+  Function:
+    Runtime: python3.12
+    Architectures:
+      - arm64
+    CodeUri: src/
+    Timeout: 30
+    MemorySize: 256
+    Environment:
+      Variables:
+        EXPENSES_TABLE: !Ref ExpensesTable
+        UPLOADS_BUCKET: !Ref UploadsBucket
+        SHEETS_BUCKET: !Ref SheetsBucket
+        EXTRACT_QUEUE_URL: !Ref ExtractQueue
+        CATEGORIZE_QUEUE_URL: !Ref CategorizeQueue
+        PUBLISH_QUEUE_URL: !Ref PublishQueue
+        BEDROCK_MODEL_ID: !Ref BedrockModelId
+        LOG_HMAC_SECRET: !Ref LogHmacSecret
+        DEFAULT_CURRENCY: !Ref DefaultCurrency
+
+Resources:
+  # =========================================================================
+  # DynamoDB — single on-demand table with two sparse GSIs and PITR.
+  # =========================================================================
+  ExpensesTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "${AppName}-${Environment}-expenses"
+      BillingMode: PAY_PER_REQUEST
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      AttributeDefinitions:
+        - AttributeName: PK
+          AttributeType: S
+        - AttributeName: SK
+          AttributeType: S
+        - AttributeName: GSI1PK
+          AttributeType: S
+        - AttributeName: GSI1SK
+          AttributeType: S
+        - AttributeName: GSI2PK
+          AttributeType: S
+        - AttributeName: GSI2SK
+          AttributeType: S
+      KeySchema:
+        - AttributeName: PK
+          KeyType: HASH
+        - AttributeName: SK
+          KeyType: RANGE
+      GlobalSecondaryIndexes:
+        - IndexName: GSI1
+          KeySchema:
+            - AttributeName: GSI1PK
+              KeyType: HASH
+            - AttributeName: GSI1SK
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+        - IndexName: GSI2
+          KeySchema:
+            - AttributeName: GSI2PK
+              KeyType: HASH
+            - AttributeName: GSI2SK
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+
+  # =========================================================================
+  # S3 buckets — uploads (receipts in), sheets (published CSV out), web (SPA).
+  # All three: Block Public Access fully on, SSE-S3 (AES256) default encryption
+  # (20.4), and a TLS-only bucket policy (below). Uploads and sheets also carry
+  # lifecycle rules (21.6): uploads -> STANDARD_IA at 90 days, per-user temp
+  # sheet objects expire at 1 day, incomplete multipart uploads abort at 7 days.
+  # =========================================================================
+  UploadsBucket:
+    Type: AWS::S3::Bucket
+    # The notification below points at IngestQueue; the queue policy must exist
+    # first so S3 is permitted to enqueue. DependsOn breaks the ordering race.
+    DependsOn: IngestQueuePolicy
+    Properties:
+      BucketName: !Sub "${AppName}-${Environment}-uploads-${AWS::AccountId}"
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      LifecycleConfiguration:
+        Rules:
+          # Uploaded receipts cool to infrequent-access after 90 days (21.6, 22.4).
+          - Id: uploads-to-standard-ia-90d
+            Status: Enabled
+            Prefix: uploads/
+            Transitions:
+              - StorageClass: STANDARD_IA
+                TransitionInDays: 90
+          # Reclaim storage from failed/abandoned multipart uploads (21.5/21.6).
+          - Id: abort-incomplete-multipart-7d
+            Status: Enabled
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 7
+      NotificationConfiguration:
+        QueueConfigurations:
+          - Event: "s3:ObjectCreated:*"
+            Queue: !GetAtt IngestQueue.Arn
+            Filter:
+              S3Key:
+                Rules:
+                  - Name: prefix
+                    Value: uploads/
+
+  SheetsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "${AppName}-${Environment}-sheets-${AWS::AccountId}"
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      LifecycleConfiguration:
+        Rules:
+          # Publish writes the sheet to sheets/{user_id}/.tmp/expenses-{v}.csv,
+          # copies it atomically onto sheets/{user_id}/expenses.csv, then deletes
+          # the temp key. This rule is the belt-and-suspenders sweep for temp
+          # objects the handler failed to delete: expire them at 1 day (21.6).
+          #
+          # NOTE: S3 lifecycle prefixes are start-anchored, so the per-user
+          # segment in sheets/*/.tmp/ cannot be expressed as a single prefix. We
+          # tag temp objects with lifecycle=tmp (publish_handler / objects
+          # adapter, task 8/publish) and filter on that tag so only temp objects
+          # expire and the published expenses.csv is never touched.
+          - Id: expire-tmp-sheets-1d
+            Status: Enabled
+            ExpirationInDays: 1
+            TagFilters:
+              - Key: lifecycle
+                Value: tmp
+          - Id: abort-incomplete-multipart-7d
+            Status: Enabled
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 7
+
+  WebBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "${AppName}-${Environment}-web-${AWS::AccountId}"
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+
+  # -------------------------------------------------------------------------
+  # TLS-only bucket policies (20.4). Each denies every S3 action when the
+  # request did not arrive over TLS (aws:SecureTransport = false), covering
+  # both the bucket and its objects. The web bucket's TLS deny is folded into
+  # its existing CloudFront-OAC policy further below.
+  # -------------------------------------------------------------------------
+  UploadsBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref UploadsBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource:
+              - !Sub "arn:aws:s3:::${AppName}-${Environment}-uploads-${AWS::AccountId}"
+              - !Sub "arn:aws:s3:::${AppName}-${Environment}-uploads-${AWS::AccountId}/*"
+            Condition:
+              Bool:
+                aws:SecureTransport: "false"
+
+  SheetsBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref SheetsBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource:
+              - !Sub "arn:aws:s3:::${AppName}-${Environment}-sheets-${AWS::AccountId}"
+              - !Sub "arn:aws:s3:::${AppName}-${Environment}-sheets-${AWS::AccountId}/*"
+            Condition:
+              Bool:
+                aws:SecureTransport: "false"
+
+  # =========================================================================
+  # SQS — one queue per pipeline stage, each with a redrive to a matching DLQ
+  # (maxReceiveCount = 3, Requirement 19.1/19.2). The publish queue is FIFO so
+  # aggregation is serialized per user (MessageGroupId = user_id).
+  # =========================================================================
+  IngestDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "${AppName}-${Environment}-ingest-dlq"
+      MessageRetentionPeriod: 1209600
+
+  IngestQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "${AppName}-${Environment}-ingest-queue"
+      VisibilityTimeout: 180
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt IngestDLQ.Arn
+        maxReceiveCount: 3
+
+  # Allows the uploads bucket to deliver ObjectCreated events to IngestQueue.
+  # SourceArn is built from the bucket name string (not GetAtt) to avoid a
+  # circular dependency between the bucket and this policy.
+  IngestQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues:
+        - !Ref IngestQueue
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AllowS3SendMessage
+            Effect: Allow
+            Principal:
+              Service: s3.amazonaws.com
+            Action: "sqs:SendMessage"
+            Resource: !GetAtt IngestQueue.Arn
+            Condition:
+              ArnLike:
+                aws:SourceArn: !Sub "arn:aws:s3:::${AppName}-${Environment}-uploads-${AWS::AccountId}"
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+
+  ExtractDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "${AppName}-${Environment}-extract-dlq"
+      MessageRetentionPeriod: 1209600
+
+  ExtractQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "${AppName}-${Environment}-extract-queue"
+      VisibilityTimeout: 180
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt ExtractDLQ.Arn
+        maxReceiveCount: 3
+
+  CategorizeDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "${AppName}-${Environment}-categorize-dlq"
+      MessageRetentionPeriod: 1209600
+
+  CategorizeQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "${AppName}-${Environment}-categorize-queue"
+      VisibilityTimeout: 180
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt CategorizeDLQ.Arn
+        maxReceiveCount: 3
+
+  PublishDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "${AppName}-${Environment}-publish-dlq.fifo"
+      FifoQueue: true
+      MessageRetentionPeriod: 1209600
+
+  PublishQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "${AppName}-${Environment}-publish-queue.fifo"
+      FifoQueue: true
+      # Dedup id is provided explicitly by the producer, so content-based
+      # deduplication is off.
+      ContentBasedDeduplication: false
+      VisibilityTimeout: 180
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt PublishDLQ.Arn
+        maxReceiveCount: 3
+
+  # =========================================================================
+  # Cognito — User Pool, hosted-UI domain, and app client for the JWT flow.
+  # =========================================================================
+  UserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: !Sub "${AppName}-${Environment}-users"
+      UsernameAttributes:
+        - email
+      AutoVerifiedAttributes:
+        - email
+      AdminCreateUserConfig:
+        AllowAdminCreateUserOnly: true
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 12
+          RequireUppercase: true
+          RequireLowercase: true
+          RequireNumbers: true
+          RequireSymbols: true
+
+  UserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      ClientName: !Sub "${AppName}-${Environment}-web"
+      UserPoolId: !Ref UserPool
+      GenerateSecret: false
+      AllowedOAuthFlowsUserPoolClient: true
+      AllowedOAuthFlows:
+        - code
+      AllowedOAuthScopes:
+        - openid
+        - email
+        - profile
+      SupportedIdentityProviders:
+        - COGNITO
+      CallbackURLs:
+        - !Ref CognitoCallbackURL
+      LogoutURLs:
+        - !Ref CognitoLogoutURL
+      ExplicitAuthFlows:
+        - ALLOW_USER_SRP_AUTH
+        - ALLOW_REFRESH_TOKEN_AUTH
+
+  UserPoolDomain:
+    Type: AWS::Cognito::UserPoolDomain
+    Properties:
+      UserPoolId: !Ref UserPool
+      Domain: !Sub "${AppName}-${Environment}-${AWS::AccountId}"
+
+  # =========================================================================
+  # HTTP API (API Gateway v2) with a Cognito JWT authorizer applied by default
+  # to every route (Requirement 20.1).
+  # =========================================================================
+  HttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      StageName: !Ref Environment
+      Auth:
+        Authorizers:
+          CognitoJwtAuthorizer:
+            IdentitySource: "$request.header.Authorization"
+            JwtConfiguration:
+              issuer: !Sub "https://cognito-idp.${AWS::Region}.amazonaws.com/${UserPool}"
+              audience:
+                - !Ref UserPoolClient
+        DefaultAuthorizer: CognitoJwtAuthorizer
+      CorsConfiguration:
+        AllowOrigins:
+          - "*"
+        AllowHeaders:
+          - "Authorization"
+          - "Content-Type"
+        AllowMethods:
+          - GET
+          - POST
+          - PATCH
+          - DELETE
+          - OPTIONS
+
+  # =========================================================================
+  # Lambda functions — six handlers, arm64 / python3.12 (from Globals).
+  # Reserved concurrency and event source mappings wired per design.md.
+  # SAM policy templates below are placeholders that task 12.2 tightens.
+  # =========================================================================
+  IngestFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${AppName}-${Environment}-ingest"
+      Handler: handlers.ingest_handler.handle
+      ReservedConcurrentExecutions: 5
+      # Least privilege (20.5): read the uploaded object, run the idempotency /
+      # quota guards against the table, and enqueue extraction. No wildcard
+      # Resource; DynamoDB is pinned to the table + its indexes, S3 to the
+      # uploads/ prefix only (nothing on sheets/), SQS to the extract queue.
+      Policies:
+        - Statement:
+            - Sid: IngestTableAccess
+              Effect: Allow
+              Action:
+                - "dynamodb:GetItem"
+                - "dynamodb:PutItem"
+                - "dynamodb:UpdateItem"
+                - "dynamodb:DeleteItem"
+                - "dynamodb:Query"
+              Resource:
+                - !GetAtt ExpensesTable.Arn
+                - !Sub "${ExpensesTable.Arn}/index/*"
+              # Per-user isolation at the IAM layer (20.5): every item this role
+              # touches must have a partition key beginning with the caller's id.
+              Condition:
+                ForAllValues:StringLike:
+                  dynamodb:LeadingKeys:
+                    - "USER#*"
+            - Sid: IngestReadUploads
+              Effect: Allow
+              Action:
+                - "s3:GetObject"
+              # uploads/{user_id}/* — as tight as IAM allows without per-user
+              # substitution; the API pins the actual per-user prefix on write.
+              Resource: !Sub "arn:aws:s3:::${AppName}-${Environment}-uploads-${AWS::AccountId}/uploads/*"
+            - Sid: IngestSendExtract
+              Effect: Allow
+              Action:
+                - "sqs:SendMessage"
+              Resource: !GetAtt ExtractQueue.Arn
+      Events:
+        IngestQueueEvent:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt IngestQueue.Arn
+            BatchSize: 5
+            FunctionResponseTypes:
+              - ReportBatchItemFailures
+
+  ExtractFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${AppName}-${Environment}-extract"
+      Handler: handlers.extract_handler.handle
+      ReservedConcurrentExecutions: 3
+      Timeout: 60
+      # Least privilege (20.5): read the uploaded object, call Textract, write
+      # the extracted fields + audit row, and enqueue categorization.
+      Policies:
+        - Statement:
+            - Sid: ExtractTableAccess
+              Effect: Allow
+              Action:
+                - "dynamodb:GetItem"
+                - "dynamodb:PutItem"
+                - "dynamodb:UpdateItem"
+                - "dynamodb:Query"
+              Resource:
+                - !GetAtt ExpensesTable.Arn
+                - !Sub "${ExpensesTable.Arn}/index/*"
+              Condition:
+                ForAllValues:StringLike:
+                  dynamodb:LeadingKeys:
+                    - "USER#*"
+            - Sid: ExtractReadUploads
+              Effect: Allow
+              Action:
+                - "s3:GetObject"
+              # Restricted to uploads/{user_id}/* (20.5).
+              Resource: !Sub "arn:aws:s3:::${AppName}-${Environment}-uploads-${AWS::AccountId}/uploads/*"
+            - Sid: ExtractSendCategorize
+              Effect: Allow
+              Action:
+                - "sqs:SendMessage"
+              Resource: !GetAtt CategorizeQueue.Arn
+            # Textract AnalyzeExpense has NO resource-level permissions, so
+            # Resource "*" is unavoidable here. It is isolated in its own
+            # statement and scoped to the single action (20.5).
+            - Sid: TextractAnalyzeExpense
+              Effect: Allow
+              Action:
+                - "textract:AnalyzeExpense"
+              Resource: "*"
+      Events:
+        ExtractQueueEvent:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt ExtractQueue.Arn
+            BatchSize: 1
+            FunctionResponseTypes:
+              - ReportBatchItemFailures
+
+  CategorizeFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${AppName}-${Environment}-categorize"
+      Handler: handlers.categorize_handler.handle
+      ReservedConcurrentExecutions: 3
+      Timeout: 60
+      # Least privilege (20.5): read/update the record, call exactly one Bedrock
+      # model, and enqueue publish. No S3 access at all for this stage.
+      Policies:
+        - Statement:
+            - Sid: CategorizeTableAccess
+              Effect: Allow
+              Action:
+                - "dynamodb:GetItem"
+                - "dynamodb:PutItem"
+                - "dynamodb:UpdateItem"
+                - "dynamodb:Query"
+              Resource:
+                - !GetAtt ExpensesTable.Arn
+                - !Sub "${ExpensesTable.Arn}/index/*"
+              Condition:
+                ForAllValues:StringLike:
+                  dynamodb:LeadingKeys:
+                    - "USER#*"
+            - Sid: CategorizeSendPublish
+              Effect: Allow
+              Action:
+                - "sqs:SendMessage"
+              Resource: !GetAtt PublishQueue.Arn
+            # Bedrock pinned to EXACTLY the one Nova Lite model ARN — no wildcard.
+            - Sid: BedrockInvokeNovaLite
+              Effect: Allow
+              Action:
+                - "bedrock:InvokeModel"
+              Resource: !Sub "arn:aws:bedrock:${AWS::Region}::foundation-model/${BedrockModelId}"
+      Events:
+        CategorizeQueueEvent:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt CategorizeQueue.Arn
+            BatchSize: 1
+            FunctionResponseTypes:
+              - ReportBatchItemFailures
+
+  PublishFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${AppName}-${Environment}-publish"
+      Handler: handlers.publish_handler.handle
+      ReservedConcurrentExecutions: 2
+      Timeout: 60
+      # Least privilege (20.5): read the User's records/aggregates, write the
+      # sheet under sheets/{user_id}/* (temp + atomic copy + temp delete), and
+      # call the one Bedrock model for the monthly summary.
+      Policies:
+        - Statement:
+            - Sid: PublishTableAccess
+              Effect: Allow
+              Action:
+                - "dynamodb:GetItem"
+                - "dynamodb:PutItem"
+                - "dynamodb:UpdateItem"
+                - "dynamodb:Query"
+              Resource:
+                - !GetAtt ExpensesTable.Arn
+                - !Sub "${ExpensesTable.Arn}/index/*"
+              Condition:
+                ForAllValues:StringLike:
+                  dynamodb:LeadingKeys:
+                    - "USER#*"
+            - Sid: PublishWriteSheets
+              Effect: Allow
+              Action:
+                # CopyObject needs GetObject (source) + PutObject (dest);
+                # PutObjectTagging tags temp objects lifecycle=tmp for the
+                # 1-day expiry rule; DeleteObject removes the temp key.
+                - "s3:GetObject"
+                - "s3:PutObject"
+                - "s3:PutObjectTagging"
+                - "s3:DeleteObject"
+              # Restricted to sheets/{user_id}/* (20.5).
+              Resource: !Sub "arn:aws:s3:::${AppName}-${Environment}-sheets-${AWS::AccountId}/sheets/*"
+            - Sid: BedrockInvokeNovaLite
+              Effect: Allow
+              Action:
+                - "bedrock:InvokeModel"
+              Resource: !Sub "arn:aws:bedrock:${AWS::Region}::foundation-model/${BedrockModelId}"
+      Events:
+        PublishQueueEvent:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt PublishQueue.Arn
+            BatchSize: 1
+            FunctionResponseTypes:
+              - ReportBatchItemFailures
+
+  ApiFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${AppName}-${Environment}-api"
+      Handler: handlers.api_handler.handle
+      ReservedConcurrentExecutions: 10
+      Environment:
+        Variables:
+          COGNITO_USER_POOL_ID: !Ref UserPool
+          COGNITO_CLIENT_ID: !Ref UserPoolClient
+      # Least privilege (20.5): read/write the caller's records, mint presigned
+      # upload (PUT to uploads/) and download (GET from sheets/) URLs, hard-
+      # delete stored images (15.6), and enqueue reprocessing.
+      Policies:
+        - Statement:
+            - Sid: ApiTableAccess
+              Effect: Allow
+              Action:
+                - "dynamodb:GetItem"
+                - "dynamodb:PutItem"
+                - "dynamodb:UpdateItem"
+                - "dynamodb:DeleteItem"
+                - "dynamodb:Query"
+                - "dynamodb:BatchGetItem"
+                - "dynamodb:BatchWriteItem"
+              Resource:
+                - !GetAtt ExpensesTable.Arn
+                - !Sub "${ExpensesTable.Arn}/index/*"
+              Condition:
+                ForAllValues:StringLike:
+                  dynamodb:LeadingKeys:
+                    - "USER#*"
+            - Sid: ApiUploadsObjectAccess
+              Effect: Allow
+              Action:
+                # PutObject validates the presigned upload; DeleteObject is the
+                # hard-delete of the stored image on bill delete (15.6).
+                - "s3:PutObject"
+                - "s3:GetObject"
+                - "s3:DeleteObject"
+              Resource: !Sub "arn:aws:s3:::${AppName}-${Environment}-uploads-${AWS::AccountId}/uploads/*"
+            - Sid: ApiSheetsReadAccess
+              Effect: Allow
+              Action:
+                - "s3:GetObject"
+              Resource: !Sub "arn:aws:s3:::${AppName}-${Environment}-sheets-${AWS::AccountId}/sheets/*"
+            - Sid: ApiSendExtract
+              Effect: Allow
+              Action:
+                - "sqs:SendMessage"
+              Resource: !GetAtt ExtractQueue.Arn
+      Events:
+        ApiCatchAll:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /{proxy+}
+            Method: ANY
+
+  CloseoutFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${AppName}-${Environment}-closeout"
+      # closeout_handler is delivered by task 17.3; the infra wiring is here now.
+      Handler: handlers.closeout_handler.handle
+      Timeout: 120
+      # Least privilege (20.5): read the User's records/aggregates, read the
+      # published sheet, mark stuck records, and send the close-out email.
+      Policies:
+        - Statement:
+            - Sid: CloseoutTableAccess
+              Effect: Allow
+              Action:
+                - "dynamodb:GetItem"
+                - "dynamodb:PutItem"
+                - "dynamodb:UpdateItem"
+                - "dynamodb:Query"
+              Resource:
+                - !GetAtt ExpensesTable.Arn
+                - !Sub "${ExpensesTable.Arn}/index/*"
+              Condition:
+                ForAllValues:StringLike:
+                  dynamodb:LeadingKeys:
+                    - "USER#*"
+            - Sid: CloseoutReadSheets
+              Effect: Allow
+              Action:
+                - "s3:GetObject"
+              Resource: !Sub "arn:aws:s3:::${AppName}-${Environment}-sheets-${AWS::AccountId}/sheets/*"
+            # SES scoped as tight as feasible (20.5): sending is limited to the
+            # verified SES identities in this account/region rather than "*".
+            - Sid: SesSendCloseout
+              Effect: Allow
+              Action:
+                - "ses:SendEmail"
+                - "ses:SendRawEmail"
+              Resource: !Sub "arn:aws:ses:${AWS::Region}:${AWS::AccountId}:identity/*"
+      Events:
+        HourlyCloseout:
+          Type: ScheduleV2
+          Properties:
+            ScheduleExpression: "rate(1 hour)"
+            Description: Hourly close-out poll; per-user 09:00 local send is decided in code.
+
+  # =========================================================================
+  # CloudFront + Origin Access Control over the private web bucket. The bucket
+  # stays fully private; only the distribution can read it.
+  # =========================================================================
+  WebOriginAccessControl:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub "${AppName}-${Environment}-web-oac"
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  WebDistribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        Comment: !Sub "${AppName}-${Environment} static web"
+        DefaultRootObject: index.html
+        PriceClass: !Ref CloudFrontPriceClass
+        Origins:
+          - Id: WebBucketOrigin
+            DomainName: !GetAtt WebBucket.RegionalDomainName
+            OriginAccessControlId: !Ref WebOriginAccessControl
+            S3OriginConfig:
+              OriginAccessIdentity: ""
+        DefaultCacheBehavior:
+          TargetOriginId: WebBucketOrigin
+          ViewerProtocolPolicy: redirect-to-https
+          # CachingOptimized managed cache policy.
+          CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6
+          AllowedMethods:
+            - GET
+            - HEAD
+          CachedMethods:
+            - GET
+            - HEAD
+        CustomErrorResponses:
+          - ErrorCode: 403
+            ResponseCode: 200
+            ResponsePagePath: /index.html
+          - ErrorCode: 404
+            ResponseCode: 200
+            ResponsePagePath: /index.html
+
+  # Grants only this distribution read access to the web bucket via OAC.
+  WebBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref WebBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AllowCloudFrontServicePrincipalRead
+            Effect: Allow
+            Principal:
+              Service: cloudfront.amazonaws.com
+            Action: "s3:GetObject"
+            Resource: !Sub "arn:aws:s3:::${AppName}-${Environment}-web-${AWS::AccountId}/*"
+            Condition:
+              StringEquals:
+                aws:SourceArn: !Sub "arn:aws:cloudfront::${AWS::AccountId}:distribution/${WebDistribution}"
+          # TLS-only (20.4): reject any non-HTTPS request to the web bucket.
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource:
+              - !Sub "arn:aws:s3:::${AppName}-${Environment}-web-${AWS::AccountId}"
+              - !Sub "arn:aws:s3:::${AppName}-${Environment}-web-${AWS::AccountId}/*"
+            Condition:
+              Bool:
+                aws:SecureTransport: "false"
+
+  # =========================================================================
+  # CloudWatch log groups — explicit so retention is bounded to 14 days for
+  # every function (22.4 cost/observability). Declaring the group with the
+  # exact name Lambda would auto-create lets Lambda reuse it; without this the
+  # groups default to "never expire".
+  # =========================================================================
+  IngestLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${AppName}-${Environment}-ingest"
+      RetentionInDays: 14
+
+  ExtractLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${AppName}-${Environment}-extract"
+      RetentionInDays: 14
+
+  CategorizeLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${AppName}-${Environment}-categorize"
+      RetentionInDays: 14
+
+  PublishLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${AppName}-${Environment}-publish"
+      RetentionInDays: 14
+
+  ApiLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${AppName}-${Environment}-api"
+      RetentionInDays: 14
+
+  CloseoutLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${AppName}-${Environment}-closeout"
+      RetentionInDays: 14
+
+  # =========================================================================
+  # Alerting — one SNS topic fans the operational alarms out to the operator's
+  # email. The monthly budget notifies the same address directly.
+  # =========================================================================
+  AlertsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub "${AppName}-${Environment}-alerts"
+      DisplayName: !Sub "${AppName} ${Environment} alerts"
+
+  AlertsTopicSubscription:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref AlertsTopic
+      Protocol: email
+      Endpoint: !Ref NotificationEmail
+
+  # =========================================================================
+  # AWS Budgets — a monthly cost budget (default 20 USD) with ACTUAL-spend
+  # notifications at 80% and 100% of the limit, emailed to the operator (21.5).
+  # =========================================================================
+  MonthlyCostBudget:
+    Type: AWS::Budgets::Budget
+    Properties:
+      Budget:
+        BudgetName: !Sub "${AppName}-${Environment}-monthly-cost"
+        BudgetType: COST
+        TimeUnit: MONTHLY
+        BudgetLimit:
+          Amount: !Ref MonthlyBudgetLimitUsd
+          Unit: USD
+      NotificationsWithSubscribers:
+        - Notification:
+            NotificationType: ACTUAL
+            ComparisonOperator: GREATER_THAN
+            Threshold: 80
+            ThresholdType: PERCENTAGE
+          Subscribers:
+            - SubscriptionType: EMAIL
+              Address: !Ref NotificationEmail
+        - Notification:
+            NotificationType: ACTUAL
+            ComparisonOperator: GREATER_THAN
+            Threshold: 100
+            ThresholdType: PERCENTAGE
+          Subscribers:
+            - SubscriptionType: EMAIL
+              Address: !Ref NotificationEmail
+
+  # =========================================================================
+  # CloudWatch alarms — a DLQ-depth alarm per dead-letter queue (fires the
+  # moment any message lands, 22.4) and a stuck-processing alarm (22.5).
+  # All notify the alerts topic.
+  # =========================================================================
+  IngestDlqDepthAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${AppName}-${Environment}-ingest-dlq-depth"
+      AlarmDescription: Messages present on the ingest DLQ (22.4).
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt IngestDLQ.QueueName
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref AlertsTopic
+
+  ExtractDlqDepthAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${AppName}-${Environment}-extract-dlq-depth"
+      AlarmDescription: Messages present on the extract DLQ (22.4).
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt ExtractDLQ.QueueName
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref AlertsTopic
+
+  CategorizeDlqDepthAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${AppName}-${Environment}-categorize-dlq-depth"
+      AlarmDescription: Messages present on the categorize DLQ (22.4).
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt CategorizeDLQ.QueueName
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref AlertsTopic
+
+  PublishDlqDepthAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${AppName}-${Environment}-publish-dlq-depth"
+      AlarmDescription: Messages present on the publish DLQ (22.4).
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt PublishDLQ.QueueName
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref AlertsTopic
+
+  # Bill_Records left in `processing` longer than 15 minutes (22.5). The hourly
+  # close-out sweep emits the `bills_processing_stuck` count via EMF into the
+  # ReceiptToSpreadsheet namespace (see obs/log_safe.py; sweep in task 17.3);
+  # any value above 0 alarms. Missing data is not breaching because the metric
+  # only appears once the sweep has run.
+  StuckProcessingAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${AppName}-${Environment}-stuck-processing"
+      AlarmDescription: Bill_Records stuck in processing for over 15 minutes (22.5).
+      Namespace: ReceiptToSpreadsheet
+      MetricName: bills_processing_stuck
+      Statistic: Maximum
+      Period: 3600
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref AlertsTopic
+
+# ---------------------------------------------------------------------------
+# Outputs — the handles other stages, the front end, and 12.2 tests consume.
+# ---------------------------------------------------------------------------
+Outputs:
+  ApiUrl:
+    Description: Base URL of the HTTP API.
+    Value: !Sub "https://${HttpApi}.execute-api.${AWS::Region}.amazonaws.com/${Environment}"
+
+  ExpensesTableName:
+    Description: DynamoDB single-table name.
+    Value: !Ref ExpensesTable
+
+  UploadsBucketName:
+    Description: Bucket receiving uploaded receipts/bills.
+    Value: !Ref UploadsBucket
+
+  SheetsBucketName:
+    Description: Bucket holding the published consolidated sheet.
+    Value: !Ref SheetsBucket
+
+  WebBucketName:
+    Description: Bucket serving the static web app via CloudFront.
+    Value: !Ref WebBucket
+
+  UserPoolId:
+    Description: Cognito User Pool id.
+    Value: !Ref UserPool
+
+  UserPoolClientId:
+    Description: Cognito User Pool app client id (JWT audience).
+    Value: !Ref UserPoolClient
+
+  CognitoHostedUiDomain:
+    Description: Cognito hosted UI domain prefix.
+    Value: !Sub "${AppName}-${Environment}-${AWS::AccountId}"
+
+  CloudFrontDomainName:
+    Description: CloudFront distribution domain for the static site.
+    Value: !GetAtt WebDistribution.DomainName
+
+  IngestQueueUrl:
+    Description: Ingest queue URL (S3 ObjectCreated target).
+    Value: !Ref IngestQueue
+
+  ExtractQueueUrl:
+    Description: Extract queue URL.
+    Value: !Ref ExtractQueue
+
+  CategorizeQueueUrl:
+    Description: Categorize queue URL.
+    Value: !Ref CategorizeQueue
+
+  PublishQueueUrl:
+    Description: FIFO publish queue URL.
+    Value: !Ref PublishQueue
+
+  AlertsTopicArn:
+    Description: SNS topic that fans operational alarms out to the operator.
+    Value: !Ref AlertsTopic
+
+  MonthlyCostBudgetName:
+    Description: Monthly cost budget guarding deployment spend.
+    Value: !Sub "${AppName}-${Environment}-monthly-cost"

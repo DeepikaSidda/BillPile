@@ -1,0 +1,44 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+env/
+.python-version
+
+# Test / tooling caches
+.pytest_cache/
+.hypothesis/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+coverage.xml
+
+# Node / web
+node_modules/
+web/node_modules/
+web/dist/
+web/.vite/
+
+# Environment & secrets — never commit real config
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# AWS SAM build artifacts
+.aws-sam/
+samconfig.toml
+
+# Editor / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.swp
